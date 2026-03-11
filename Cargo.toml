@@ -1,0 +1,16 @@
+[package]
+name = "vectorized-graph-playground"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+bitsvec = { version = "0.1.1", path = "bitsvec" }
+rand = "0.10.0"
+rayon = "1.11.0"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
