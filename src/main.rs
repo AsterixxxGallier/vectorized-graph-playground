@@ -155,11 +155,11 @@ impl VecGraph {
     pub fn count_single_source_shortest_paths(&self, source: usize, counts: &mut Vec<usize>) {
         counts[0] += 1;
         counts[1] += self.targets(source).count_ones();
-        let mut this_level = self.targets(source).clone();
-        let mut not_seen = !this_level.clone();
+        let mut last_level = self.targets(source).clone();
+        let mut not_seen = !last_level.clone();
         let mut next_level = self.empty_vec();
         for level in 2..self.len() {
-            self.advance_front(&this_level, &mut next_level);
+            self.advance_front(&last_level, &mut next_level);
             next_level &= &not_seen;
             not_seen ^= &next_level;
             let targets_reached = next_level.count_ones();
@@ -167,7 +167,7 @@ impl VecGraph {
                 break;
             }
             counts[level] += targets_reached;
-            core::mem::swap(&mut this_level, &mut next_level);
+            core::mem::swap(&mut last_level, &mut next_level);
             next_level.set_all_false();
         }
     }
