@@ -30,6 +30,14 @@ impl VecGraph {
         this
     }
 
+    pub fn cyclic(node_count: usize) -> Self {
+        let mut this = Self::empty(node_count);
+        for source in 0..node_count {
+            this.add_edge(source, (source + 1) % node_count);
+        }
+        this
+    }
+
     pub fn random_simple(rng: &mut dyn rand::Rng, node_count: usize, edge_count: usize) -> Self {
         let mut this = Self::empty(node_count);
         this.add_random_simple_edges(rng, edge_count);
@@ -147,8 +155,20 @@ impl VecGraph {
     /// For each source in `front`, each target of that source is added to `out`.
     fn advance_front(&self, front: &BitVec, out: &mut BitVec) {
         // this is basically matrix multiplication (but with and/or instead of times/plus)
-        for source in front.iter_ones_dense() {
-            *out |= self.targets(source);
+        let mut source_element_offset = 0;
+        for source_item in front.storage() {
+            for mut source_element in source_item.to_array() {
+                let mut source_element_bit = 0;
+                while source_element != 0 {
+                    if source_element & 1 == 1 {
+                        let source = source_element_offset + source_element_bit;
+                        *out |= self.targets(source);
+                    }
+                    source_element_bit += 1;
+                    source_element >>= 1;
+                }
+                source_element_offset += size_of_val(&source_element) * 8;
+            }
         }
     }
 
