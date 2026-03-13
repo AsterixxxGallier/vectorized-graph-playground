@@ -238,9 +238,26 @@ fn main() {
     let node_count = 6400;
     let edges_per_node = 10;
     let graph = VecGraph::random_simple(&mut rng, node_count, node_count * edges_per_node);
+    // let graph = VecGraph::cyclic(node_count);
     let start = Instant::now();
     let counts = graph.count_all_pairs_shortest_paths();
-    // 26458400
-    println!("{:?}", counts[3]);
-    println!("took {:?}", start.elapsed());
+    let duration = start.elapsed();
+    // [6400, 128000, 2467284, 26458400, 11899786, 130]
+    // println!("{:?}", counts.iter().take_while(|count| **count > 0).collect::<Vec<_>>());
+    println!(
+        "{:?} average shortest path length",
+        counts
+            .iter()
+            .enumerate()
+            .map(|(i, c)| i * *c)
+            .sum::<usize>() as f32
+            / (node_count
+            * node_count) as f32,
+    );
+    println!(
+        "{:?}/{:?} pairs connected",
+        counts.iter().sum::<usize>(),
+        node_count * node_count,
+    );
+    println!("took {:?}", duration);
 }
