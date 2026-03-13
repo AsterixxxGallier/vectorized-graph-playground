@@ -157,6 +157,7 @@ impl VecGraph {
         counts[1] += self.targets(source).count_ones();
         let mut last_level = self.targets(source).clone();
         let mut not_seen = !last_level.clone();
+        not_seen.set(source, false);
         let mut next_level = self.empty_vec();
         for level in 2..self.len() {
             self.advance_front(&last_level, &mut next_level);
