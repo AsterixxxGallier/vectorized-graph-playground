@@ -169,7 +169,6 @@ impl VecGraph {
             }
             counts[level] += targets_reached;
             core::mem::swap(&mut last_level, &mut next_level);
-            next_level.set_all_false();
         }
     }
 
