@@ -107,45 +107,8 @@ impl VecGraph {
         matrix.iter().map(BitVec::inverse).collect()
     }
 
-    /// performs 'out = (matrix * self.edges)' with OR for addition and AND for multiplication
-    fn multiply_with_edges(&self, matrix: &Vec<BitVec>, out: &mut Vec<BitVec>) {
-        /*let mut product_buffer = self.empty_vec();
-        // This makes use of the fact that Self is undirected, hence self.edges is symmetric.
-        for i in 0..self.len() {
-            for j in 0..self.len() {
-                // out[i][j] <- OR_k (matrix[i][k] && self.edges[k][j])
-                // because of symmetry:
-                // out[i][j] <- OR_k (matrix[i][k] && self.edges[j][k])
-                matrix[i].and_into_buffer(&self.edges[j], &mut product_buffer);
-                out[i].set(j, product_buffer.any());
-            }
-        }*/
-
-        // This makes use of the fact that Self is undirected, hence self.edges is symmetric.
-        for i in 0..self.len() {
-            for j in 0..self.len() {
-                // out[i][j] <- OR_k (matrix[i][k] && self.edges[k][j])
-                // because of symmetry:
-                // out[i][j] <- OR_k (matrix[i][k] && self.edges[j][k])
-                out[i].set(j, matrix[i].and_is_non_zero(&self.edges[j]));
-            }
-        }
-    }
-
-    fn multiply_components(matrix: &mut Vec<BitVec>, filter: &Vec<BitVec>) {
-        for (row, filter_row) in matrix.iter_mut().zip(filter) {
-            row.and_inplace(filter_row);
-        }
-    }
-
-    fn xor_components(matrix: &mut Vec<BitVec>, filter: &Vec<BitVec>) {
-        for (row, filter_row) in matrix.iter_mut().zip(filter) {
-            row.xor_inplace(filter_row);
-        }
-    }
-
     fn count_ones(matrix: &Vec<BitVec>) -> usize {
-        matrix.iter().map(|row| row.count_ones()).sum()
+        matrix.par_iter().map(|row| row.count_ones()).sum()
     }
 
     fn targets(&self, source: usize) -> &BitVec {
@@ -155,20 +118,8 @@ impl VecGraph {
     /// For each source in `front`, each target of that source is added to `out`.
     fn advance_front(&self, front: &BitVec, out: &mut BitVec) {
         // this is basically matrix multiplication (but with and/or instead of times/plus)
-        let mut source_element_offset = 0;
-        for source_item in front.storage() {
-            for mut source_element in source_item.to_array() {
-                let mut source_element_bit = 0;
-                while source_element != 0 {
-                    if source_element & 1 == 1 {
-                        let source = source_element_offset + source_element_bit;
-                        *out |= self.targets(source);
-                    }
-                    source_element_bit += 1;
-                    source_element >>= 1;
-                }
-                source_element_offset += size_of_val(&source_element) * 8;
-            }
+        for source in front.iter_ones_dense() {
+            *out |= self.targets(source);
         }
     }
 
@@ -211,8 +162,13 @@ impl VecGraph {
             )
     }
 
-    pub fn count_all_pairs_shortest_paths_slower(&self, counts: &mut Vec<usize>) {
-        let mut level = 0;
+    pub fn count_all_pairs_shortest_paths_faster(&self) -> Vec<usize> {
+        let edge_lists = (0..self.len())
+            .into_par_iter()
+            .map(|source| self.targets(source).iter_ones_sparse().collect::<Vec<_>>())
+            .collect::<Vec<_>>();
+
+        let mut counts = Vec::new();
         let mut last_fronts = self.identity_matrix();
         let mut next_fronts = self.zero_matrix();
         let mut not_seen = Self::inverse(&last_fronts);
@@ -221,15 +177,21 @@ impl VecGraph {
             if ones == 0 {
                 break;
             }
-            counts[level] += ones;
-            self.multiply_with_edges(&last_fronts, &mut next_fronts);
-            Self::multiply_components(&mut next_fronts, &not_seen);
-            Self::xor_components(&mut not_seen, &next_fronts);
+            counts.push(ones);
+            next_fronts.par_iter_mut().enumerate().for_each(|(source, next_front)| {
+                for &target in &edge_lists[source] {
+                    *next_front |= &last_fronts[target];
+                }
+                next_front.and_inplace(&not_seen[source]);
+            });
+            not_seen.par_iter_mut().enumerate().for_each(|(index, row)| {
+                row.xor_inplace(&next_fronts[index]);
+            });
             // next_fronts becomes last_fronts
             // last_fronts becomes next_fronts (which is overridden next iteration before being read)
             core::mem::swap(&mut next_fronts, &mut last_fronts);
-            level += 1;
         }
+        counts
     }
 }
 
@@ -240,7 +202,7 @@ fn main() {
     let graph = VecGraph::random_simple(&mut rng, node_count, node_count * edges_per_node);
     // let graph = VecGraph::cyclic(node_count);
     let start = Instant::now();
-    let counts = graph.count_all_pairs_shortest_paths();
+    let counts = graph.count_all_pairs_shortest_paths_faster();
     let duration = start.elapsed();
     // [6400, 128000, 2467284, 26458400, 11899786, 130]
     // println!("{:?}", counts.iter().take_while(|count| **count > 0).collect::<Vec<_>>());
@@ -251,8 +213,7 @@ fn main() {
             .enumerate()
             .map(|(i, c)| i * *c)
             .sum::<usize>() as f32
-            / (node_count
-            * node_count) as f32,
+            / (node_count * node_count) as f32,
     );
     println!(
         "{:?}/{:?} pairs connected",
@@ -261,3 +222,58 @@ fn main() {
     );
     println!("took {:?}", duration);
 }
+
+/*fn main() {
+    let mut rng = rand::rngs::SmallRng::seed_from_u64(4);
+    let node_count = 5;
+    let edges_per_node = 1;
+    let graph = VecGraph::random_simple(&mut rng, node_count, node_count * edges_per_node);
+    /*
+
+    0 -- 2
+    0 -- 3
+    0 -- 4
+    1 -- 3
+    3 -- 4
+
+      2
+     /
+    0---3--1
+     \ /
+      4
+
+    von 0: (0) 0  (1) 2 3 4  (2) 1
+    von 1: (0) 1  (1) 3      (2) 0 4  (3) 2
+    von 2: (0) 2  (1) 0      (2) 3 4  (3) 1
+    von 3: (0) 3  (1) 0 1 4  (2) 2
+    von 4: (0) 4  (1) 0 3    (2) 1 2
+    counts (0) 5  (1) 10     (2) 8    (3) 2
+
+
+     */
+    for targets in &graph.edges {
+        for target in 0..node_count {
+            if targets[target] {
+                print!("1");
+            } else {
+                print!("0");
+            }
+        }
+        println!();
+    }
+    let start = Instant::now();
+    let counts = graph.count_all_pairs_shortest_paths();
+    // let mut counts = vec![0; node_count];
+    // graph.count_single_source_shortest_paths(0, &mut counts);
+    // graph.count_single_source_shortest_paths(1, &mut counts);
+    // graph.count_single_source_shortest_paths(2, &mut counts);
+    // graph.count_single_source_shortest_paths(3, &mut counts);
+    // [6400, 128000, 2467284, 26458400, 11899786, 130]
+    println!("{:?}", counts.iter().take_while(|count| **count > 0).collect::<Vec<_>>());
+    println!(
+        "{:?}/{:?} pairs connected",
+        counts.iter().sum::<usize>(),
+        node_count * node_count,
+    );
+    println!("took {:?}", start.elapsed());
+}*/
