@@ -317,9 +317,15 @@ fn goldilocks_neighbours(
 fn rewire(
     graph: &mut VecGraph,
     goldilocks_neighbours: &Vec<Vec<usize>>,
+    node_ids: &NodeIds,
+    distances: &Distances,
     rewiring_count: usize,
+    min_edge_length: f64,
+    max_edge_length: f64,
     rng: &mut impl Rng,
 ) {
+    let min_edge_length_squared = min_edge_length * min_edge_length;
+    let max_edge_length_squared = max_edge_length * max_edge_length;
     let mut degree_distribution =
         WeightedTreeIndex::new((0..graph.len()).map(|source| graph.degree(source))).unwrap();
     let mut buffer = Vec::new();
@@ -331,7 +337,13 @@ fn rewire(
             buffer.extend(graph.iter_targets(source));
             target = *buffer.choose(rng).unwrap();
             buffer.clear();
-            if goldilocks_neighbours[source]
+            let length_squared = distances.distance_squared(
+                node_ids.id_of(source).unwrap(),
+                node_ids.id_of(target).unwrap(),
+            );
+            let length_in_bounds = min_edge_length_squared <= length_squared &&
+                length_squared <= max_edge_length_squared;
+            if length_in_bounds && goldilocks_neighbours[source]
                 .iter()
                 .any(|&new_target| !graph.has_edge(source, new_target))
             {
@@ -373,14 +385,22 @@ fn main() {
     let distances = Distances::from_nodes(node_locations);
 
     println!("creating graph");
+    let min_edge_length = 0.0;
+    let max_edge_length = f64::INFINITY;
     let graph = VecGraph::from_edges(
         node_count,
-        edges.iter().map(|edge| {
-            (
-                node_ids.index_of(edge.first_node).unwrap(),
-                node_ids.index_of(edge.second_node).unwrap(),
-            )
-        }),
+        edges
+            .iter()
+            .filter(|edge| {
+                let length = distances.distance_squared(edge.first_node, edge.second_node);
+                min_edge_length <= length && length <= max_edge_length
+            })
+            .map(|edge| {
+                (
+                    node_ids.index_of(edge.first_node).unwrap(),
+                    node_ids.index_of(edge.second_node).unwrap(),
+                )
+            }),
     );
 
     println!("finding connected components");
@@ -413,18 +433,24 @@ fn main() {
     let goldilocks_neighbours =
         goldilocks_neighbours(&node_ids, &distances, min_distance, max_distance);
 
-    let mut rng = SmallRng::seed_from_u64(0);
-    // let mut rng = rand::make_rng::<SmallRng>();
-    let rewiring_probability = 0.1;
+    // let mut rng = SmallRng::seed_from_u64(0);
+    let mut rng = rand::make_rng::<SmallRng>();
+    let rewiring_probability = 0.01;
     let rewiring_count = (graph.count_edges() as f64 * rewiring_probability) as usize;
-    for _ in 0..100 {
+    for _ in 0..10 {
         let start = Instant::now();
         let mut graph_clone = graph.clone();
         println!("rewiring with probability {rewiring_probability}");
+        let min_rewire_edge_length = 0.0;
+        let max_rewire_edge_length = f64::INFINITY;
         rewire(
             &mut graph_clone,
             &goldilocks_neighbours,
+            &node_ids,
+            &distances,
             rewiring_count,
+            min_rewire_edge_length,
+            max_rewire_edge_length,
             &mut rng,
         );
 
