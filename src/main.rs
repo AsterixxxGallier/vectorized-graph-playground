@@ -9,6 +9,7 @@ use rand::distr::{Distribution, Uniform};
 use rand::prelude::IndexedRandom;
 use rand::rngs::SmallRng;
 use rand::{Rng, RngExt, SeedableRng};
+use rand_distr::weighted::WeightedTreeIndex;
 use rayon::prelude::*;
 use std::collections::HashSet;
 use std::ops::RangeBounds;
@@ -98,6 +99,10 @@ impl VecGraph {
 
     pub fn iter_targets(&self, source: usize) -> impl Iterator<Item = usize> {
         self.targets(source).iter_ones_dense()
+    }
+
+    pub fn degree(&self, source: usize) -> usize {
+        self.targets(source).count_ones()
     }
 
     fn empty_vec(&self) -> BitVec {
@@ -315,17 +320,19 @@ fn rewire(
     rewiring_count: usize,
     rng: &mut impl Rng,
 ) {
+    let mut neighbours: Vec<Vec<usize>> = (0..graph.len())
+        .map(|source| graph.iter_targets(source).collect())
+        .collect();
+    let mut degree_distribution = WeightedTreeIndex::new(neighbours.iter().map(Vec::len)).unwrap();
     for _ in 0..rewiring_count {
         let mut source;
         let mut target;
         loop {
-            source = rng.random_range(0..graph.len());
-            target = rng.random_range(0..graph.len());
-            if graph.has_edge(source, target)
-                && !goldilocks_neighbours[source].is_empty()
-                && goldilocks_neighbours[source]
-                    .iter()
-                    .any(|&new_target| !graph.has_edge(source, new_target))
+            source = degree_distribution.sample(rng);
+            target = *neighbours[source].choose(rng).unwrap();
+            if goldilocks_neighbours[source]
+                .iter()
+                .any(|&new_target| !graph.has_edge(source, new_target))
             {
                 graph.remove_edge(source, target);
                 let still_connected = graph.path_exists(source, target);
@@ -333,6 +340,18 @@ fn rewire(
                     graph.add_edge(source, target);
                     continue;
                 }
+
+                let source_neighbours = &mut neighbours[source];
+                let target_index = source_neighbours.binary_search(&target).unwrap();
+                source_neighbours.remove(target_index);
+                degree_distribution.update(source, source_neighbours.len());
+
+                let target_neighbours = &mut neighbours[target];
+                // assert!(target_neighbours.is_sorted(), "rem: {target_neighbours:?}");
+                let source_index = target_neighbours.binary_search(&source).unwrap();
+                target_neighbours.remove(source_index);
+                // assert!(target_neighbours.is_sorted(), "after_rem: {target_neighbours:?}");
+                degree_distribution.update(target, target_neighbours.len());
                 break;
             }
         }
@@ -345,6 +364,18 @@ fn rewire(
             }
         }
         graph.add_edge(source, new_target);
+
+        let source_neighbours = &mut neighbours[source];
+        let new_target_index = source_neighbours.binary_search(&new_target).unwrap_err();
+        source_neighbours.insert(new_target_index, new_target);
+        degree_distribution.update(source, source_neighbours.len());
+
+        let new_target_neighbours = &mut neighbours[new_target];
+        // assert!(new_target_neighbours.is_sorted(), "ins: {new_target_neighbours:?}");
+        let source_index = new_target_neighbours.binary_search(&source).unwrap_err();
+        new_target_neighbours.insert(source_index, source);
+        // assert!(new_target_neighbours.is_sorted(), "after_ins: {new_target_neighbours:?}");
+        degree_distribution.update(new_target, new_target_neighbours.len());
     }
 }
 
@@ -403,19 +434,27 @@ fn main() {
     let goldilocks_neighbours =
         goldilocks_neighbours(&node_ids, &distances, min_distance, max_distance);
 
-    // let mut rng = SmallRng::seed_from_u64(0);
-    let mut rng = rand::make_rng::<SmallRng>();
+    let mut rng = SmallRng::seed_from_u64(0);
+    // let mut rng = rand::make_rng::<SmallRng>();
     let rewiring_probability = 0.1;
     let rewiring_count = (graph.count_edges() as f64 * rewiring_probability) as usize;
     for _ in 0..100 {
+        let start = Instant::now();
         let mut graph_clone = graph.clone();
         println!("rewiring with probability {rewiring_probability}");
-        rewire(&mut graph_clone, &goldilocks_neighbours, rewiring_count, &mut rng);
+        rewire(
+            &mut graph_clone,
+            &goldilocks_neighbours,
+            rewiring_count,
+            &mut rng,
+        );
 
+        let duration = start.elapsed();
+        println!("took {:?}", duration);
         println!("computing");
-        // let start = Instant::now();
+        let start = Instant::now();
         let counts = graph_clone.count_all_pairs_shortest_paths_faster();
-        // let duration = start.elapsed();
+        let duration = start.elapsed();
         // println!(
         //     "{:?}",
         //     counts
@@ -437,6 +476,6 @@ fn main() {
         //     counts.iter().sum::<usize>(),
         //     node_count * node_count,
         // );
-        // println!("took {:?}", duration);
+        println!("took {:?}", duration);
     }
 }
