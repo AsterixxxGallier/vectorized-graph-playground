@@ -320,16 +320,17 @@ fn rewire(
     rewiring_count: usize,
     rng: &mut impl Rng,
 ) {
-    let mut neighbours: Vec<Vec<usize>> = (0..graph.len())
-        .map(|source| graph.iter_targets(source).collect())
-        .collect();
-    let mut degree_distribution = WeightedTreeIndex::new(neighbours.iter().map(Vec::len)).unwrap();
+    let mut degree_distribution =
+        WeightedTreeIndex::new((0..graph.len()).map(|source| graph.degree(source))).unwrap();
+    let mut buffer = Vec::new();
     for _ in 0..rewiring_count {
         let mut source;
         let mut target;
         loop {
             source = degree_distribution.sample(rng);
-            target = *neighbours[source].choose(rng).unwrap();
+            buffer.extend(graph.iter_targets(source));
+            target = *buffer.choose(rng).unwrap();
+            buffer.clear();
             if goldilocks_neighbours[source]
                 .iter()
                 .any(|&new_target| !graph.has_edge(source, new_target))
@@ -340,18 +341,7 @@ fn rewire(
                     graph.add_edge(source, target);
                     continue;
                 }
-
-                let source_neighbours = &mut neighbours[source];
-                let target_index = source_neighbours.binary_search(&target).unwrap();
-                source_neighbours.remove(target_index);
-                degree_distribution.update(source, source_neighbours.len());
-
-                let target_neighbours = &mut neighbours[target];
-                // assert!(target_neighbours.is_sorted(), "rem: {target_neighbours:?}");
-                let source_index = target_neighbours.binary_search(&source).unwrap();
-                target_neighbours.remove(source_index);
-                // assert!(target_neighbours.is_sorted(), "after_rem: {target_neighbours:?}");
-                degree_distribution.update(target, target_neighbours.len());
+                degree_distribution.update(target, graph.degree(target));
                 break;
             }
         }
@@ -364,18 +354,7 @@ fn rewire(
             }
         }
         graph.add_edge(source, new_target);
-
-        let source_neighbours = &mut neighbours[source];
-        let new_target_index = source_neighbours.binary_search(&new_target).unwrap_err();
-        source_neighbours.insert(new_target_index, new_target);
-        degree_distribution.update(source, source_neighbours.len());
-
-        let new_target_neighbours = &mut neighbours[new_target];
-        // assert!(new_target_neighbours.is_sorted(), "ins: {new_target_neighbours:?}");
-        let source_index = new_target_neighbours.binary_search(&source).unwrap_err();
-        new_target_neighbours.insert(source_index, source);
-        // assert!(new_target_neighbours.is_sorted(), "after_ins: {new_target_neighbours:?}");
-        degree_distribution.update(new_target, new_target_neighbours.len());
+        degree_distribution.update(new_target, graph.degree(new_target));
     }
 }
 
