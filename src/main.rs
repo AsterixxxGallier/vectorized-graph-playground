@@ -6,8 +6,12 @@ use crate::distances::Distances;
 use crate::node_ids::NodeIds;
 use bitsvec::BitVecSimd;
 use rand::distr::{Distribution, Uniform};
+use rand::prelude::IndexedRandom;
+use rand::rngs::SmallRng;
+use rand::{Rng, RngExt, SeedableRng};
 use rayon::prelude::*;
 use std::collections::HashSet;
+use std::ops::RangeBounds;
 use std::simd::*;
 use std::time::Instant;
 
@@ -18,6 +22,7 @@ mod node_ids;
 type BitVec = BitVecSimd<[u64x2; 500], 2>;
 
 /// Undirected graph.
+#[derive(Clone)]
 pub struct VecGraph {
     // edges[source][target] <==> (source, target) in edges
     edges: Vec<BitVec>,
@@ -91,6 +96,10 @@ impl VecGraph {
         self.edges.par_iter().map(|vec| vec.count_ones()).sum()
     }
 
+    pub fn iter_targets(&self, source: usize) -> impl Iterator<Item = usize> {
+        self.targets(source).iter_ones_dense()
+    }
+
     fn empty_vec(&self) -> BitVec {
         BitVec::zeros(self.len())
     }
@@ -159,6 +168,40 @@ impl VecGraph {
             }
         }
         components
+    }
+
+    pub fn path_exists(&self, source: usize, target: usize) -> bool {
+        let mut not_seen = self.full_vec();
+        let mut last_front = self.vec_from_index(source);
+        let mut next_front = self.empty_vec();
+        while last_front.any() {
+            if last_front[target] {
+                return true;
+            }
+            self.advance_front(&last_front, &mut next_front);
+            next_front.and_inplace(&not_seen);
+            not_seen.xor_inplace(&next_front);
+            core::mem::swap(&mut next_front, &mut last_front);
+            next_front.set_all_false();
+        }
+        false
+    }
+
+    pub fn is_connected(&self) -> bool {
+        let seed = 0;
+        let mut not_seen = self.full_vec();
+        let mut last_front = self.vec_from_index(seed);
+        let mut next_front = self.empty_vec();
+        let mut component = last_front.clone();
+        while last_front.any() {
+            self.advance_front(&last_front, &mut next_front);
+            next_front.and_inplace(&not_seen);
+            not_seen.xor_inplace(&next_front);
+            component.or_inplace(&next_front);
+            core::mem::swap(&mut next_front, &mut last_front);
+            next_front.set_all_false();
+        }
+        component.all()
     }
 
     pub fn count_single_source_shortest_paths(&self, source: usize, counts: &mut Vec<usize>) {
@@ -239,6 +282,72 @@ impl VecGraph {
     }
 }
 
+fn goldilocks_neighbours(
+    node_ids: &NodeIds,
+    distances: &Distances,
+    min_distance: f64,
+    max_distance: f64,
+) -> Vec<Vec<usize>> {
+    let min_distance_squared = min_distance * min_distance;
+    let max_distance_squared = max_distance * max_distance;
+    (0..node_ids.len())
+        .into_par_iter()
+        .map(|source| {
+            (0..node_ids.len())
+                .filter(|&target| {
+                    if source == target {
+                        return false;
+                    }
+                    let source_id = node_ids.id_of(source).unwrap();
+                    let target_id = node_ids.id_of(target).unwrap();
+                    let distance_squared = distances.distance_squared(source_id, target_id);
+                    min_distance_squared <= distance_squared
+                        && distance_squared <= max_distance_squared
+                })
+                .collect()
+        })
+        .collect()
+}
+
+fn rewire(
+    graph: &mut VecGraph,
+    goldilocks_neighbours: &Vec<Vec<usize>>,
+    rewiring_count: usize,
+    rng: &mut impl Rng,
+) {
+    for _ in 0..rewiring_count {
+        let mut source;
+        let mut target;
+        loop {
+            source = rng.random_range(0..graph.len());
+            target = rng.random_range(0..graph.len());
+            if graph.has_edge(source, target)
+                && !goldilocks_neighbours[source].is_empty()
+                && goldilocks_neighbours[source]
+                    .iter()
+                    .any(|&new_target| !graph.has_edge(source, new_target))
+            {
+                graph.remove_edge(source, target);
+                let still_connected = graph.path_exists(source, target);
+                if !still_connected {
+                    graph.add_edge(source, target);
+                    continue;
+                }
+                break;
+            }
+        }
+
+        let mut new_target;
+        loop {
+            new_target = *goldilocks_neighbours[source].choose(rng).unwrap();
+            if new_target != target && !graph.has_edge(source, new_target) {
+                break;
+            }
+        }
+        graph.add_edge(source, new_target);
+    }
+}
+
 fn main() {
     println!("reading csv files");
     let node_locations: Vec<Node> = read_csv("data/nodes.csv");
@@ -250,7 +359,6 @@ fn main() {
         .flat_map(|edge| [edge.first_node, edge.second_node])
         .collect();
     let node_count = nodes.len();
-    dbg!(node_count);
     let node_ids = NodeIds::from(nodes.iter().copied());
     let distances = Distances::from_nodes(node_locations);
 
@@ -281,41 +389,54 @@ fn main() {
     );
     let graph = VecGraph::from_edges(
         node_count,
-        edges
-            .into_iter()
-            .filter_map(|edge| {
-                Some((
-                    node_ids.index_of(edge.first_node)?,
-                    node_ids.index_of(edge.second_node)?,
-                ))
-            }),
+        edges.into_iter().filter_map(|edge| {
+            Some((
+                node_ids.index_of(edge.first_node)?,
+                node_ids.index_of(edge.second_node)?,
+            ))
+        }),
     );
 
-    println!("computing");
-    let start = Instant::now();
-    let counts = graph.count_all_pairs_shortest_paths_faster();
-    let duration = start.elapsed();
-    // [6400, 128000, 2467284, 26458400, 11899786, 130]
-    println!(
-        "{:?}",
-        counts
-            .iter()
-            .take_while(|count| **count > 0)
-            .collect::<Vec<_>>()
-    );
-    println!(
-        "{:?} average shortest path length",
-        counts
-            .iter()
-            .enumerate()
-            .map(|(i, c)| i * *c)
-            .sum::<usize>() as f32
-            / (node_count * node_count) as f32,
-    );
-    println!(
-        "{:?}/{:?} pairs connected",
-        counts.iter().sum::<usize>(),
-        node_count * node_count,
-    );
-    println!("took {:?}", duration);
+    println!("calculating goldilocks neighbours");
+    let min_distance = 0.0;
+    let max_distance = f64::INFINITY;
+    let goldilocks_neighbours =
+        goldilocks_neighbours(&node_ids, &distances, min_distance, max_distance);
+
+    // let mut rng = SmallRng::seed_from_u64(0);
+    let mut rng = rand::make_rng::<SmallRng>();
+    let rewiring_probability = 0.1;
+    let rewiring_count = (graph.count_edges() as f64 * rewiring_probability) as usize;
+    for _ in 0..100 {
+        let mut graph_clone = graph.clone();
+        println!("rewiring with probability {rewiring_probability}");
+        rewire(&mut graph_clone, &goldilocks_neighbours, rewiring_count, &mut rng);
+
+        println!("computing");
+        // let start = Instant::now();
+        let counts = graph_clone.count_all_pairs_shortest_paths_faster();
+        // let duration = start.elapsed();
+        // println!(
+        //     "{:?}",
+        //     counts
+        //         .iter()
+        //         .take_while(|count| **count > 0)
+        //         .collect::<Vec<_>>()
+        // );
+        println!(
+            "{:?} average shortest path length",
+            counts
+                .iter()
+                .enumerate()
+                .map(|(i, c)| i * *c)
+                .sum::<usize>() as f32
+                / (node_count * node_count) as f32,
+        );
+        // println!(
+        //     "{:?}/{:?} pairs connected",
+        //     counts.iter().sum::<usize>(),
+        //     node_count * node_count,
+        // );
+        // println!("took {:?}", duration);
+    }
 }

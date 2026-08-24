@@ -11,6 +11,10 @@ impl NodeIds {
         }
     }
     
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+    
     pub fn contains(&self, id: u32) -> bool {
         self.inner.contains(&id)
     }
