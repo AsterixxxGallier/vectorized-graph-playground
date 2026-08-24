@@ -7,6 +7,9 @@ edition = "2024"
 bitsvec = { version = "0.1.1", path = "bitsvec" }
 rand = "0.10.0"
 rayon = "1.11.0"
+serde = { version = "1.0.229", features = ["derive"] }
+csv = "1.4.0"
+indexmap = "2.14.0"
 
 [profile.release]
 opt-level = 3

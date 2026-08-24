@@ -1,11 +1,19 @@
 #![feature(portable_simd)]
+#![allow(unused)]
 
+use crate::data::{read_csv, Edge, Node};
+use crate::distances::Distances;
+use crate::node_ids::NodeIds;
 use bitsvec::BitVecSimd;
 use rand::distr::{Distribution, Uniform};
-use rand::SeedableRng;
 use rayon::prelude::*;
+use std::collections::HashSet;
 use std::simd::*;
 use std::time::Instant;
+
+mod data;
+mod distances;
+mod node_ids;
 
 type BitVec = BitVecSimd<[u64x2; 500], 2>;
 
@@ -87,6 +95,10 @@ impl VecGraph {
         BitVec::zeros(self.len())
     }
 
+    fn full_vec(&self) -> BitVec {
+        BitVec::ones(self.len())
+    }
+
     fn vec_from_index(&self, node: usize) -> BitVec {
         let mut vec = self.empty_vec();
         vec.set(node, true);
@@ -121,6 +133,32 @@ impl VecGraph {
         for source in front.iter_ones_dense() {
             *out |= self.targets(source);
         }
+    }
+
+    pub fn connected_components(&self) -> Vec<Vec<usize>> {
+        let mut components = Vec::new();
+        let mut not_seen = self.full_vec();
+        loop {
+            let seed = not_seen.iter_ones_sparse().next();
+            if let Some(seed) = seed {
+                let mut last_front = self.vec_from_index(seed);
+                let mut next_front = self.empty_vec();
+                let mut component = last_front.clone();
+                while last_front.any() {
+                    self.advance_front(&last_front, &mut next_front);
+                    next_front.and_inplace(&not_seen);
+                    not_seen.xor_inplace(&next_front);
+                    component.or_inplace(&next_front);
+                    core::mem::swap(&mut next_front, &mut last_front);
+                    next_front.set_all_false();
+                }
+                components.push(component.iter_ones_dense().collect());
+                not_seen.and_inplace(&!component);
+            } else {
+                break;
+            }
+        }
+        components
     }
 
     pub fn count_single_source_shortest_paths(&self, source: usize, counts: &mut Vec<usize>) {
@@ -178,15 +216,21 @@ impl VecGraph {
                 break;
             }
             counts.push(ones);
-            next_fronts.par_iter_mut().enumerate().for_each(|(source, next_front)| {
-                for &target in &edge_lists[source] {
-                    *next_front |= &last_fronts[target];
-                }
-                next_front.and_inplace(&not_seen[source]);
-            });
-            not_seen.par_iter_mut().enumerate().for_each(|(index, row)| {
-                row.xor_inplace(&next_fronts[index]);
-            });
+            next_fronts
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(source, next_front)| {
+                    for &target in &edge_lists[source] {
+                        *next_front |= &last_fronts[target];
+                    }
+                    next_front.and_inplace(&not_seen[source]);
+                });
+            not_seen
+                .par_iter_mut()
+                .enumerate()
+                .for_each(|(index, row)| {
+                    row.xor_inplace(&next_fronts[index]);
+                });
             // next_fronts becomes last_fronts
             // last_fronts becomes next_fronts (which is overridden next iteration before being read)
             core::mem::swap(&mut next_fronts, &mut last_fronts);
@@ -196,16 +240,69 @@ impl VecGraph {
 }
 
 fn main() {
-    let mut rng = rand::rngs::SmallRng::seed_from_u64(0);
-    let node_count = 6400;
-    let edges_per_node = 10;
-    let graph = VecGraph::random_simple(&mut rng, node_count, node_count * edges_per_node);
-    // let graph = VecGraph::cyclic(node_count);
+    println!("reading csv files");
+    let node_locations: Vec<Node> = read_csv("data/nodes.csv");
+    let edges: Vec<Edge> = read_csv("data/edges.csv");
+
+    println!("processing nodes");
+    let nodes: HashSet<u32> = edges
+        .iter()
+        .flat_map(|edge| [edge.first_node, edge.second_node])
+        .collect();
+    let node_count = nodes.len();
+    dbg!(node_count);
+    let node_ids = NodeIds::from(nodes.iter().copied());
+    let distances = Distances::from_nodes(node_locations);
+
+    println!("creating graph");
+    let graph = VecGraph::from_edges(
+        node_count,
+        edges.iter().map(|edge| {
+            (
+                node_ids.index_of(edge.first_node).unwrap(),
+                node_ids.index_of(edge.second_node).unwrap(),
+            )
+        }),
+    );
+
+    println!("finding connected components");
+    let connected_components = graph.connected_components();
+    let big_connected_component = connected_components
+        .into_iter()
+        .max_by_key(|component| component.len())
+        .unwrap();
+
+    println!("creating graph from biggest component");
+    let node_count = big_connected_component.len();
+    let node_ids = NodeIds::from(
+        big_connected_component
+            .into_iter()
+            .map(|index| node_ids.id_of(index).unwrap()),
+    );
+    let graph = VecGraph::from_edges(
+        node_count,
+        edges
+            .into_iter()
+            .filter_map(|edge| {
+                Some((
+                    node_ids.index_of(edge.first_node)?,
+                    node_ids.index_of(edge.second_node)?,
+                ))
+            }),
+    );
+
+    println!("computing");
     let start = Instant::now();
     let counts = graph.count_all_pairs_shortest_paths_faster();
     let duration = start.elapsed();
     // [6400, 128000, 2467284, 26458400, 11899786, 130]
-    // println!("{:?}", counts.iter().take_while(|count| **count > 0).collect::<Vec<_>>());
+    println!(
+        "{:?}",
+        counts
+            .iter()
+            .take_while(|count| **count > 0)
+            .collect::<Vec<_>>()
+    );
     println!(
         "{:?} average shortest path length",
         counts
@@ -222,58 +319,3 @@ fn main() {
     );
     println!("took {:?}", duration);
 }
-
-/*fn main() {
-    let mut rng = rand::rngs::SmallRng::seed_from_u64(4);
-    let node_count = 5;
-    let edges_per_node = 1;
-    let graph = VecGraph::random_simple(&mut rng, node_count, node_count * edges_per_node);
-    /*
-
-    0 -- 2
-    0 -- 3
-    0 -- 4
-    1 -- 3
-    3 -- 4
-
-      2
-     /
-    0---3--1
-     \ /
-      4
-
-    von 0: (0) 0  (1) 2 3 4  (2) 1
-    von 1: (0) 1  (1) 3      (2) 0 4  (3) 2
-    von 2: (0) 2  (1) 0      (2) 3 4  (3) 1
-    von 3: (0) 3  (1) 0 1 4  (2) 2
-    von 4: (0) 4  (1) 0 3    (2) 1 2
-    counts (0) 5  (1) 10     (2) 8    (3) 2
-
-
-     */
-    for targets in &graph.edges {
-        for target in 0..node_count {
-            if targets[target] {
-                print!("1");
-            } else {
-                print!("0");
-            }
-        }
-        println!();
-    }
-    let start = Instant::now();
-    let counts = graph.count_all_pairs_shortest_paths();
-    // let mut counts = vec![0; node_count];
-    // graph.count_single_source_shortest_paths(0, &mut counts);
-    // graph.count_single_source_shortest_paths(1, &mut counts);
-    // graph.count_single_source_shortest_paths(2, &mut counts);
-    // graph.count_single_source_shortest_paths(3, &mut counts);
-    // [6400, 128000, 2467284, 26458400, 11899786, 130]
-    println!("{:?}", counts.iter().take_while(|count| **count > 0).collect::<Vec<_>>());
-    println!(
-        "{:?}/{:?} pairs connected",
-        counts.iter().sum::<usize>(),
-        node_count * node_count,
-    );
-    println!("took {:?}", start.elapsed());
-}*/
