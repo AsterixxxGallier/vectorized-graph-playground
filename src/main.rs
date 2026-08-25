@@ -1,5 +1,4 @@
 #![feature(portable_simd)]
-#![allow(unused)]
 
 use crate::data::{read_csv, Edge, Node};
 use crate::distances::Distances;
@@ -8,13 +7,12 @@ use bitsvec::BitVecSimd;
 use rand::distr::{Distribution, Uniform};
 use rand::prelude::IndexedRandom;
 use rand::rngs::SmallRng;
-use rand::{Rng, RngExt, SeedableRng};
+use rand::Rng;
 use rand_distr::weighted::WeightedTreeIndex;
 use rayon::prelude::*;
 use std::collections::HashSet;
-use std::ops::RangeBounds;
+use std::iter::repeat_with;
 use std::simd::*;
-use std::time::Instant;
 
 mod data;
 mod distances;
@@ -52,13 +50,13 @@ impl VecGraph {
         this
     }
 
-    pub fn random_simple(rng: &mut dyn rand::Rng, node_count: usize, edge_count: usize) -> Self {
+    pub fn random_simple(rng: &mut dyn Rng, node_count: usize, edge_count: usize) -> Self {
         let mut this = Self::empty(node_count);
         this.add_random_simple_edges(rng, edge_count);
         this
     }
 
-    fn add_random_simple_edges(&mut self, rng: &mut dyn rand::Rng, mut edge_count: usize) {
+    fn add_random_simple_edges(&mut self, rng: &mut dyn Rng, mut edge_count: usize) {
         let distribution = Uniform::new(0, self.len()).unwrap();
         'outer: while edge_count > 0 {
             'inner: loop {
@@ -341,11 +339,12 @@ fn rewire(
                 node_ids.id_of(source).unwrap(),
                 node_ids.id_of(target).unwrap(),
             );
-            let length_in_bounds = min_edge_length_squared <= length_squared &&
-                length_squared <= max_edge_length_squared;
-            if length_in_bounds && goldilocks_neighbours[source]
-                .iter()
-                .any(|&new_target| !graph.has_edge(source, new_target))
+            let length_in_bounds = min_edge_length_squared <= length_squared
+                && length_squared <= max_edge_length_squared;
+            if length_in_bounds
+                && goldilocks_neighbours[source]
+                    .iter()
+                    .any(|&new_target| !graph.has_edge(source, new_target))
             {
                 graph.remove_edge(source, target);
                 let still_connected = graph.path_exists(source, target);
@@ -366,34 +365,65 @@ fn rewire(
             }
         }
         graph.add_edge(source, new_target);
-        degree_distribution.update(new_target, graph.degree(new_target));
+        degree_distribution.update(new_target, graph.degree(new_target)).unwrap();
     }
 }
 
-fn main() {
-    println!("reading csv files");
+struct Resources {
+    edges: Vec<Edge>,
+    node_ids: NodeIds,
+    distances: Distances,
+}
+
+fn initialize_resources() -> Resources {
     let node_locations: Vec<Node> = read_csv("data/nodes.csv");
     let edges: Vec<Edge> = read_csv("data/edges.csv");
 
-    println!("processing nodes");
     let nodes: HashSet<u32> = edges
         .iter()
         .flat_map(|edge| [edge.first_node, edge.second_node])
         .collect();
-    let node_count = nodes.len();
     let node_ids = NodeIds::from(nodes.iter().copied());
     let distances = Distances::from_nodes(node_locations);
 
-    println!("creating graph");
-    let min_edge_length = 0.0;
-    let max_edge_length = f64::INFINITY;
+    Resources {
+        edges,
+        node_ids,
+        distances,
+    }
+}
+
+struct Config {
+    min_edge_length: f64,
+    max_edge_length: f64,
+    min_original_edge_length: f64,
+    max_original_edge_length: f64,
+    min_replaced_edge_length: f64,
+    max_replaced_edge_length: f64,
+    rewiring_probability: f64,
+}
+
+fn collect_shortest_path_lengths(
+    resources: &Resources,
+    config: &Config,
+    samples: usize,
+) -> Vec<Vec<usize>> {
+    let Resources {
+        edges,
+        node_ids,
+        distances,
+    } = resources;
+    let node_count = node_ids.len();
+
     let graph = VecGraph::from_edges(
         node_count,
         edges
             .iter()
             .filter(|edge| {
-                let length = distances.distance_squared(edge.first_node, edge.second_node);
-                min_edge_length <= length && length <= max_edge_length
+                let length_squared = distances.distance_squared(edge.first_node, edge.second_node);
+                let min_edge_length_squared = config.min_edge_length * config.min_edge_length;
+                let max_edge_length_squared = config.max_edge_length * config.max_edge_length;
+                min_edge_length_squared <= length_squared && length_squared <= max_edge_length_squared
             })
             .map(|edge| {
                 (
@@ -403,14 +433,12 @@ fn main() {
             }),
     );
 
-    println!("finding connected components");
     let connected_components = graph.connected_components();
     let big_connected_component = connected_components
         .into_iter()
         .max_by_key(|component| component.len())
         .unwrap();
 
-    println!("creating graph from biggest component");
     let node_count = big_connected_component.len();
     let node_ids = NodeIds::from(
         big_connected_component
@@ -427,60 +455,81 @@ fn main() {
         }),
     );
 
-    println!("calculating goldilocks neighbours");
-    let min_distance = 0.0;
-    let max_distance = f64::INFINITY;
-    let goldilocks_neighbours =
-        goldilocks_neighbours(&node_ids, &distances, min_distance, max_distance);
+    let goldilocks_neighbours = goldilocks_neighbours(
+        &node_ids,
+        &distances,
+        config.min_original_edge_length,
+        config.max_original_edge_length,
+    );
+
+    // TODO: parallelize rewiring
 
     // let mut rng = SmallRng::seed_from_u64(0);
     let mut rng = rand::make_rng::<SmallRng>();
-    let rewiring_probability = 0.01;
-    let rewiring_count = (graph.count_edges() as f64 * rewiring_probability) as usize;
-    for _ in 0..10 {
-        let start = Instant::now();
-        let mut graph_clone = graph.clone();
-        println!("rewiring with probability {rewiring_probability}");
-        let min_rewire_edge_length = 0.0;
-        let max_rewire_edge_length = f64::INFINITY;
-        rewire(
-            &mut graph_clone,
-            &goldilocks_neighbours,
-            &node_ids,
-            &distances,
-            rewiring_count,
-            min_rewire_edge_length,
-            max_rewire_edge_length,
-            &mut rng,
-        );
+    let rewiring_count = (graph.count_edges() as f64 * config.rewiring_probability) as usize;
+    (0..samples)
+        .map(|_| {
+            let mut graph_clone = graph.clone();
+            rewire(
+                &mut graph_clone,
+                &goldilocks_neighbours,
+                &node_ids,
+                &distances,
+                rewiring_count,
+                config.min_replaced_edge_length,
+                config.max_replaced_edge_length,
+                &mut rng,
+            );
 
-        let duration = start.elapsed();
-        println!("took {:?}", duration);
-        println!("computing");
-        let start = Instant::now();
-        let counts = graph_clone.count_all_pairs_shortest_paths_faster();
-        let duration = start.elapsed();
-        // println!(
-        //     "{:?}",
-        //     counts
-        //         .iter()
-        //         .take_while(|count| **count > 0)
-        //         .collect::<Vec<_>>()
-        // );
-        println!(
-            "{:?} average shortest path length",
-            counts
-                .iter()
-                .enumerate()
-                .map(|(i, c)| i * *c)
-                .sum::<usize>() as f32
-                / (node_count * node_count) as f32,
-        );
-        // println!(
-        //     "{:?}/{:?} pairs connected",
-        //     counts.iter().sum::<usize>(),
-        //     node_count * node_count,
-        // );
-        println!("took {:?}", duration);
+            graph_clone.count_all_pairs_shortest_paths_faster()
+        })
+        .collect()
+}
+
+fn transpose<T>(row_len: usize, rows: impl Iterator<Item = Vec<T>>) -> Vec<Vec<T>> {
+    let mut result: Vec<Vec<T>> = repeat_with(Vec::new).take(row_len).collect();
+    for row in rows {
+        for (index, value) in row.into_iter().enumerate() {
+            result[index].push(value);
+        }
     }
+    result
+}
+
+fn main() {
+    let resources = initialize_resources();
+    let distance_thresholds = [1000.0, 2000.0, 5000.0, 10_000.0, f64::INFINITY];
+    let rewiring_probabilities = [
+        0.000_01, 0.000_02, 0.000_05, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02,
+        0.05, 0.1,
+    ];
+    let n_iterations = 16;
+    distance_thresholds.into_iter().for_each(|distance_threshold| {
+        println!("distance threshold: {distance_threshold}");
+        let results: Vec<Vec<Vec<usize>>> = transpose(
+            n_iterations,
+            rewiring_probabilities
+                .into_iter()
+                .map(|rewiring_probability| {
+                    println!("rewiring probability: {rewiring_probability}");
+                    let config = Config {
+                        min_edge_length: 0.0,
+                        max_edge_length: f64::INFINITY,
+                        min_original_edge_length: 0.0,
+                        max_original_edge_length: 300.0,
+                        min_replaced_edge_length: 300.0,
+                        max_replaced_edge_length: distance_threshold,
+                        rewiring_probability,
+                    };
+                    let shortest_path_lengths = collect_shortest_path_lengths(&resources, &config, n_iterations);
+                    let average_average = shortest_path_lengths.iter().map(|counts| {
+                        counts.iter().enumerate().map(|(length, &count)| length * count).sum::<usize>()
+                    }).sum::<usize>() as f64 / (7191.0 * 7191.0 * n_iterations as f64);
+                    println!("avg: {average_average}");
+                    shortest_path_lengths
+                }),
+        );
+        let file_path = format!("./results/{}k.json", distance_threshold / 1000.0);
+        std::fs::write(file_path, json::stringify(results)).unwrap();
+    });
 }

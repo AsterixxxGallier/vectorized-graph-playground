@@ -10,6 +10,7 @@ rand_distr = "0.6.0"
 rayon = "1.11.0"
 serde = { version = "1.0.229", features = ["derive"] }
 csv = "1.4.0"
+json = "0.12.4"
 indexmap = "2.14.0"
 
 [profile.release]
