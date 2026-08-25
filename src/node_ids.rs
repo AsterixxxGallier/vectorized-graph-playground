@@ -10,13 +10,9 @@ impl NodeIds {
             inner: nodes.collect(),
         }
     }
-    
+
     pub fn len(&self) -> usize {
         self.inner.len()
-    }
-    
-    pub fn contains(&self, id: u32) -> bool {
-        self.inner.contains(&id)
     }
 
     pub fn index_of(&self, id: u32) -> Option<usize> {
