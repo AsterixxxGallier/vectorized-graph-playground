@@ -1,5 +1,6 @@
 use indexmap::IndexSet;
 
+#[derive(Clone)]
 pub struct NodeIds {
     inner: IndexSet<u32>,
 }

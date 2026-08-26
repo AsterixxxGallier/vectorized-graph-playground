@@ -1,6 +1,5 @@
 #![feature(portable_simd)]
 
-use std::time::Instant;
 use crate::data::{read_csv, Edge, Node};
 use crate::distances::Distances;
 use crate::node_ids::NodeIds;
@@ -92,6 +91,13 @@ impl VecGraph {
     /// Number of nodes.
     pub fn len(&self) -> usize {
         self.edges.len()
+    }
+
+    pub fn edges(&self) -> impl Iterator<Item = (usize, usize)> {
+        (0..self.len()).flat_map(|source| {
+            self.iter_targets(source)
+                .map(move |target| (source, target))
+        })
     }
 
     pub fn count_edges(&self) -> usize {
@@ -438,11 +444,7 @@ fn make_graph(resources: &Resources, config: &PrefilteringConfig) -> VecGraph {
     )
 }
 
-fn find_connected_component(
-    edges: &Vec<Edge>,
-    node_ids: &NodeIds,
-    graph: &VecGraph,
-) -> (NodeIds, VecGraph) {
+fn find_connected_component(node_ids: &NodeIds, graph: &VecGraph) -> (NodeIds, VecGraph) {
     let connected_components = graph.connected_components();
     let big_connected_component = connected_components
         .into_iter()
@@ -450,47 +452,29 @@ fn find_connected_component(
         .unwrap();
 
     let node_count = big_connected_component.len();
-    let node_ids = NodeIds::from(
+    let component_node_ids = NodeIds::from(
         big_connected_component
             .into_iter()
             .map(|index| node_ids.id_of(index).unwrap()),
     );
     let graph = VecGraph::from_edges(
         node_count,
-        edges.into_iter().filter_map(|edge| {
-            Some((
-                node_ids.index_of(edge.first_node)?,
-                node_ids.index_of(edge.second_node)?,
-            ))
-        }),
+        graph
+            .edges()
+            .filter_map(|(first_node_index, second_node_index)| {
+                let first_node_id = node_ids.id_of(first_node_index).unwrap();
+                let second_node_id = node_ids.id_of(second_node_index).unwrap();
+                Some((
+                    component_node_ids.index_of(first_node_id)?,
+                    component_node_ids.index_of(second_node_id)?,
+                ))
+            }),
     );
 
-    (node_ids, graph)
-}
-
-macro_rules! time {
-    ($($block:tt)*) => {
-        {
-            let start = Instant::now();
-            $($block)*
-            dbg!(start.elapsed());
-        }
-    };
-}
-
-macro_rules! time_expr {
-    ($e:expr) => {
-        {
-            let start = Instant::now();
-            let result = $e;
-            dbg!(start.elapsed());
-            result
-        }
-    };
+    (component_node_ids, graph)
 }
 
 fn perform_rewiring(
-    edges: &Vec<Edge>,
     node_ids: &NodeIds,
     distances: &Distances,
     graph: &VecGraph,
@@ -512,7 +496,17 @@ fn perform_rewiring(
         &mut rng,
     );
 
-    find_connected_component(edges, node_ids, &graph_clone)
+    find_connected_component(node_ids, &graph_clone)
+}
+
+fn index_weighted_average(values: &[usize]) -> f64 {
+    let sum: usize = values
+        .iter()
+        .enumerate()
+        .map(|(index, &value)| index * value)
+        .sum();
+    let count: usize = values.iter().copied().sum();
+    sum as f64 / count as f64
 }
 
 fn main() {
@@ -523,8 +517,7 @@ fn main() {
     };
     let graph = make_graph(&resources, &config);
     // graph is about 6 MB
-    let (node_ids, graph) =
-        find_connected_component(&resources.edges, &resources.node_ids, &graph);
+    let (node_ids, graph) = find_connected_component(&resources.node_ids, &graph);
     let distance_thresholds = [1000.0, 2000.0, 5000.0, 10_000.0, f64::INFINITY];
     let rewiring_probabilities = [
         0.000_01, 0.000_02, 0.000_05, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02,
@@ -544,38 +537,32 @@ fn main() {
             );
 
             let results: Vec<Vec<Vec<usize>>> = (0..n_iterations)
-                .into_par_iter()
+                .into_iter()
                 .map(|i| {
                     rewiring_probabilities
                         .into_iter()
-                        // .skip(5)
                         .map(|rewiring_probability| {
-                            println!("iteration {i}, rewiring probability: {rewiring_probability}");
+                            // println!("iteration {i}, rewiring probability: {rewiring_probability}");
                             let rewiring_config = RewiringConfig {
                                 min_original_edge_length: 0.0,
                                 max_original_edge_length: 300.0,
                                 rewiring_probability,
                             };
                             let (_node_ids, graph) = perform_rewiring(
-                                &resources.edges,
                                 &node_ids,
                                 &resources.distances,
                                 &graph,
                                 &rewiring_config,
                                 &goldilocks_edges,
                             );
-                        // })
-                        // .map(|(_node_ids, graph)| {
-                            // let shortest_path_lengths = graph.count_all_pairs_shortest_paths_sequential();
-                            // let average = shortest_path_lengths
-                            //     .iter()
-                            //     .enumerate()
-                            //     .map(|(length, &count)| length * count)
-                            //     .sum::<usize>() as f64
-                            //     / (7191.0 * 7191.0);
-                            // println!("avg: {average}");
-                            // shortest_path_lengths
-                            graph.count_all_pairs_shortest_paths_sequential()
+                            // })
+                            // .map(|(_node_ids, graph)| {
+                            let shortest_path_lengths =
+                                graph.count_all_pairs_shortest_paths();
+                            let average = index_weighted_average(&shortest_path_lengths);
+                            println!("[{i}/{rewiring_probability}] avg: {average}");
+                            shortest_path_lengths
+                            // graph.count_all_pairs_shortest_paths_sequential()
                         })
                         .collect()
                 })

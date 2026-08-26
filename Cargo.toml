@@ -15,8 +15,6 @@ indexmap = "2.14.0"
 
 [profile.release]
 opt-level = 3
-lto = "fat"
-codegen-units = 1
 panic = "abort"
 strip = true
 debug = true
