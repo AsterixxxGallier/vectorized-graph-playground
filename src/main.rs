@@ -1,11 +1,14 @@
 #![feature(portable_simd)]
 
+use std::time::Instant;
+use rayon::iter::ParallelIterator;
 use crate::data::{read_csv, Edge};
 use crate::node_ids::NodeIds;
 use graph::VecGraph;
 use rand::rngs::SmallRng;
 use rand::seq::index;
 use rand::Rng;
+use rayon::prelude::IntoParallelIterator;
 
 mod data;
 pub mod graph;
@@ -185,6 +188,7 @@ fn index_weighted_average(values: &[usize]) -> f64 {
 }
 
 fn main() {
+    let start = Instant::now();
     let edges: Vec<Edge> = read_csv("./data/edges.csv");
     let node_ids = NodeIds::from_edges(&edges);
     let config = PrefilteringConfig {
@@ -213,10 +217,10 @@ fn main() {
             );
 
             let results: Vec<Vec<Vec<usize>>> = (0..n_iterations)
-                .into_iter()
+                .into_par_iter()
                 .map(|i| {
                     rewiring_probabilities
-                        .into_iter()
+                        .into_par_iter()
                         .map(|rewiring_probability| {
                             // println!("iteration {i}, rewiring probability: {rewiring_probability}");
                             let rewiring_config = RewiringConfig {
@@ -231,7 +235,7 @@ fn main() {
                                 &rewiring_config,
                                 &goldilocks_edges,
                             );
-                            let shortest_path_lengths = graph.count_all_pairs_shortest_paths();
+                            let shortest_path_lengths = graph.count_all_pairs_shortest_paths_sequential();
                             let average = index_weighted_average(&shortest_path_lengths);
                             println!("[{i}/{rewiring_probability}] avg: {average}");
                             shortest_path_lengths
@@ -242,4 +246,5 @@ fn main() {
             let file_path = format!("./results/{}k.json", distance_threshold / 1000.0);
             std::fs::write(file_path, json::stringify(results)).unwrap();
         });
+    dbg!(start.elapsed());
 }
