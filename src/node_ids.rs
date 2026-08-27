@@ -1,4 +1,6 @@
+use std::collections::HashSet;
 use indexmap::IndexSet;
+use crate::data::Edge;
 
 #[derive(Clone)]
 pub struct NodeIds {
@@ -6,7 +8,17 @@ pub struct NodeIds {
 }
 
 impl NodeIds {
-    pub fn from(nodes: impl Iterator<Item = u32>) -> Self {
+    pub fn from_edges(edges: &Vec<Edge>) -> Self {
+        let nodes: HashSet<u32> = edges
+            .iter()
+            .flat_map(|edge| [edge.first_node, edge.second_node])
+            .collect();
+        Self {
+            inner: nodes.into_iter().collect(),
+        }
+    }
+    
+    pub fn from_ids(nodes: impl Iterator<Item = u32>) -> Self {
         Self {
             inner: nodes.collect(),
         }
