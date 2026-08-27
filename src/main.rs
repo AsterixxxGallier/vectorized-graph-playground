@@ -1,14 +1,15 @@
 #![feature(portable_simd)]
 
-use std::time::Instant;
-use rayon::iter::ParallelIterator;
 use crate::data::{read_csv, Edge};
 use crate::node_ids::NodeIds;
 use graph::VecGraph;
+use indicatif::{ProgressBar, ProgressStyle};
 use rand::rngs::SmallRng;
 use rand::seq::index;
 use rand::Rng;
-use rayon::prelude::IntoParallelIterator;
+use rayon::iter::ParallelIterator;
+use rayon::prelude::{IndexedParallelIterator, IntoParallelIterator, IntoParallelRefIterator};
+use std::time::Instant;
 
 mod data;
 pub mod graph;
@@ -177,6 +178,7 @@ fn perform_rewiring(
     find_connected_component(node_ids, &graph_clone)
 }
 
+#[expect(unused)]
 fn index_weighted_average(values: &[usize]) -> f64 {
     let sum: usize = values
         .iter()
@@ -185,6 +187,20 @@ fn index_weighted_average(values: &[usize]) -> f64 {
         .sum();
     let count: usize = values.iter().copied().sum();
     sum as f64 / count as f64
+}
+
+#[expect(unused)]
+fn range_f64(start: f64, end: f64, len: usize) -> impl Iterator<Item = f64> {
+    let step = (end - start) / (len - 1) as f64;
+    (0..len).map(move |index| start + index as f64 * step)
+}
+
+#[expect(unused)]
+fn par_range_f64(start: f64, end: f64, len: usize) -> impl IndexedParallelIterator<Item = f64> {
+    let step = (end - start) / (len - 1) as f64;
+    (0..len)
+        .into_par_iter()
+        .map(move |index| start + index as f64 * step)
 }
 
 fn main() {
@@ -198,30 +214,43 @@ fn main() {
     let graph = make_graph(&edges, &node_ids, &config);
     // graph is about 6 MB
     let (node_ids, graph) = find_connected_component(&node_ids, &graph);
-    let distance_thresholds = [1000.0, 2000.0, 5000.0, 10_000.0, f64::INFINITY];
-    let rewiring_probabilities = [
+    let distance_thresholds = [1000.0, 2000.0, 5000.0, 10_000.0];
+    let rewiring_probabilities = || [
         0.000_01, 0.000_02, 0.000_05, 0.0001, 0.0002, 0.0005, 0.001, 0.002, 0.005, 0.01, 0.02,
         0.05, 0.1,
-    ];
-    let n_iterations = 16;
+    ].into_par_iter();
+    let steps = 13;
+    // let rewiring_probabilities = || par_range_f64(-3.75, -1.0, steps).map(|exp| 10.0f64.powf(exp));
+    let n_iterations = (0..steps)
+        .map(|index| {
+            let t = index as f64 / (steps - 1) as f64;
+            let t = 1.0 - t;
+            let t = t * t;
+            let t = 1.0 - t;
+            (t * 256.0 + (1.0 - t) * 4.0) as usize
+            // if t <= 0.15 {
+            //     4096
+            // } else {
+            //     (t * 64.0 + (1.0 - t) * 4.0) as usize
+            // }
+        })
+        .collect::<Vec<_>>();
     distance_thresholds
         .into_iter()
         .for_each(|distance_threshold| {
             println!("distance threshold: {distance_threshold}");
-            let goldilocks_edges = goldilocks_edges(
-                &edges,
-                &graph,
-                &node_ids,
-                300.0,
-                distance_threshold,
-            );
+            let progress_bar = ProgressBar::new(
+                n_iterations.iter().sum::<usize>() as u64,
+            ).with_style(ProgressStyle::with_template("{wide_bar} {pos}/{len} {eta}").unwrap());
+            let goldilocks_edges =
+                goldilocks_edges(&edges, &graph, &node_ids, 300.0, distance_threshold);
 
-            let results: Vec<Vec<Vec<usize>>> = (0..n_iterations)
-                .into_par_iter()
-                .map(|i| {
-                    rewiring_probabilities
+            let results: Vec<Vec<Vec<usize>>> = rewiring_probabilities()
+                .zip(n_iterations.par_iter().copied())
+                .map(|(rewiring_probability, n_iterations)| {
+                    (0..n_iterations)
                         .into_par_iter()
-                        .map(|rewiring_probability| {
+                        .map(|_| {
                             // println!("iteration {i}, rewiring probability: {rewiring_probability}");
                             let rewiring_config = RewiringConfig {
                                 min_original_edge_length: 0.0,
@@ -235,9 +264,11 @@ fn main() {
                                 &rewiring_config,
                                 &goldilocks_edges,
                             );
-                            let shortest_path_lengths = graph.count_all_pairs_shortest_paths_sequential();
-                            let average = index_weighted_average(&shortest_path_lengths);
-                            println!("[{i}/{rewiring_probability}] avg: {average}");
+                            let shortest_path_lengths =
+                                graph.count_all_pairs_shortest_paths_sequential();
+                            // let average = index_weighted_average(&shortest_path_lengths);
+                            // println!("[{i}/{rewiring_probability}] avg: {average}");
+                            progress_bar.inc(1);
                             shortest_path_lengths
                         })
                         .collect()
@@ -246,5 +277,6 @@ fn main() {
             let file_path = format!("./results/{}k.json", distance_threshold / 1000.0);
             std::fs::write(file_path, json::stringify(results)).unwrap();
         });
+    println!("{:?}", rewiring_probabilities().collect::<Vec<_>>());
     dbg!(start.elapsed());
 }
