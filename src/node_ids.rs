@@ -8,20 +8,18 @@ pub struct NodeIds {
 }
 
 impl NodeIds {
+    pub fn from_ids(nodes: impl Iterator<Item = u32>) -> Self {
+        Self {
+            inner: nodes.collect(),
+        }
+    }
+
     pub fn from_edges(edges: &Vec<Edge>) -> Self {
         let nodes: HashSet<u32> = edges
             .iter()
             .flat_map(|edge| [edge.first_node, edge.second_node])
             .collect();
-        Self {
-            inner: nodes.into_iter().collect(),
-        }
-    }
-    
-    pub fn from_ids(nodes: impl Iterator<Item = u32>) -> Self {
-        Self {
-            inner: nodes.collect(),
-        }
+        Self::from_ids(nodes.into_iter())
     }
 
     pub fn len(&self) -> usize {
